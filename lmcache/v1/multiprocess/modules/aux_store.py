@@ -29,7 +29,11 @@ import torch
 
 # First Party
 from lmcache.logging import init_logger
-from lmcache.v1.distributed.api import MemoryLayoutDesc
+from lmcache.v1.distributed.api import (
+    MemoryLayoutDesc,
+    PrefetchRequestSpec,
+    TrimPolicy,
+)
 from lmcache.v1.multiprocess.custom_types import IPCCacheServerKey
 
 if TYPE_CHECKING:
@@ -207,7 +211,15 @@ class AuxBlobStore:
         if n == 0 or n != len(sizes) or len(set(sizes)) != 1:
             return False
         sm = self._ctx.storage_manager
-        handle = sm.submit_prefetch_task(obj_keys, self._layout(sizes[0]))
+        # SPARSE: per-chunk fingerprint fetch, not a prefix — mirrors the CB
+        # KV retrieve's prefetch shape.
+        handle = sm.submit_prefetch_task(
+            PrefetchRequestSpec(
+                keys=obj_keys,
+                layout_desc=self._layout(sizes[0]),
+                policy=TrimPolicy.SPARSE,
+            )
+        )
         sm.wait_prefetch_status(handle, self.prefetch_timeout_s)
         with sm.read_prefetched_results(obj_keys) as memory_objs:
             if memory_objs is None or len(memory_objs) != n:
