@@ -131,6 +131,52 @@ def cb_skip_mamba_groups(groups):
     )
 
 
+#: Reserved layer-name prefix for CacheBlend fused-aux page pools. The
+#: connector registers its pool tensor under ``cb.aux_pool.<tokens_per_block>``
+#: and the suffix carries the group's logical block size (= the LMCache chunk
+#: size), so the synthetic engine group needs no side-channel configuration.
+CB_AUX_POOL_LAYER_PREFIX = "cb.aux_pool."
+
+
+def cb_aux_pool_entries(kv_caches) -> "list[tuple[str, int]]":
+    """CacheBlend fused-aux pool entries among the registered tensors.
+
+    Presence-gated (no env): any registered layer name starting with
+    :data:`CB_AUX_POOL_LAYER_PREFIX` is a connector-owned aux page pool that
+    must form its own synthetic engine group (its pages hold per-chunk
+    opaque aux blobs, addressed by connector-synthesized block ids).
+
+    Args:
+        kv_caches: Registered tensors keyed by layer name.
+
+    Returns:
+        ``(layer_name, tokens_per_block)`` per aux pool, in registration
+        order; empty for models without one.
+
+    Raises:
+        ValueError: If a marker name's block-size suffix does not parse.
+    """
+    entries: list[tuple[str, int]] = []
+    for name in kv_caches:
+        if not name.startswith(CB_AUX_POOL_LAYER_PREFIX):
+            continue
+        suffix = name[len(CB_AUX_POOL_LAYER_PREFIX) :]
+        try:
+            tokens_per_block = int(suffix)
+        except ValueError as exc:
+            raise ValueError(
+                f"aux pool layer name {name!r}: block-size suffix "
+                f"{suffix!r} is not an integer"
+            ) from exc
+        if tokens_per_block <= 0:
+            raise ValueError(
+                f"aux pool layer name {name!r}: tokens_per_block must be "
+                f"positive, got {tokens_per_block}"
+            )
+        entries.append((name, tokens_per_block))
+    return entries
+
+
 def cb_kept_group_indices(groups) -> list[int]:
     """Indices of the groups :func:`cb_skip_mamba_groups` keeps, in order.
 
