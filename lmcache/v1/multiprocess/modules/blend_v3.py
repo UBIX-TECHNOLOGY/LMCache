@@ -103,22 +103,26 @@ class _CBRopeState:
     cos_sin_caches: list[torch.Tensor]
     group_to_cache: list[int]  # engine group idx -> cache idx; empty = cache 0
 
-    def cache_for_group(self, engine_group_idx: int) -> torch.Tensor:
+    def cache_for_group(self, engine_group_idx: int) -> "torch.Tensor | None":
         """The cos/sin cache for one engine group.
 
         Engine groups partition layers by attention type, and rope follows
         attention type (sliding=local theta, full=global theta),
-        so each engine group has exactly one cache.
+        so each engine group has exactly one cache. NoPE models (e.g.
+        NemotronH, whose attention layers apply no rotary at all) register
+        zero caches; every group then gets ``None`` and re-RoPE is skipped.
 
         Args:
             engine_group_idx: The kernel group's engine group index.
 
         Returns:
-            The group's cos/sin cache tensor.
+            The group's cos/sin cache tensor, or ``None`` for NoPE models.
 
         Raises:
             RuntimeError: If ``engine_group_idx`` is outside the map.
         """
+        if not self.cos_sin_caches:
+            return None
         if not self.group_to_cache:
             return self.cos_sin_caches[0]
         if engine_group_idx >= len(self.group_to_cache):
@@ -619,8 +623,9 @@ class BlendV3Module(InstanceLivenessTarget):
                 f"Instance {instance_id} has no paged KV cache registered; "
                 "send REGISTER_KV_CACHE before CB_REGISTER_ROPE_V3."
             )
-        if not cos_sin_caches_ipc:
-            raise ValueError("CB_REGISTER_ROPE_V3 requires >=1 cos/sin cache.")
+        # Zero caches = NoPE model (attention layers apply no rotary): the
+        # rope state still carries head layout for scatter geometry, and
+        # every re-RoPE consumer skips rotation.
         if group_to_cache:
             if min(group_to_cache) < 0 or max(group_to_cache) >= len(
                 cos_sin_caches_ipc
@@ -680,7 +685,7 @@ class BlendV3Module(InstanceLivenessTarget):
             instance_id,
             len(cos_sin_caches),
             [tuple(c.shape) for c in cos_sin_caches],
-            cos_sin_caches[0].dtype,
+            cos_sin_caches[0].dtype if cos_sin_caches else "n/a (NoPE)",
             head_size,
             is_neox_style,
             "uniform" if not group_to_cache else str(group_to_cache),
@@ -1693,6 +1698,8 @@ class BlendV3Module(InstanceLivenessTarget):
         """
         if not slots_to_rope:
             return
+        if not rope_state.cos_sin_caches:
+            return  # NoPE model: stored K is position-independent.
         num_groups = gpu_context.kv_layer_groups_manager.num_kernel_groups
         for group_idx in range(num_groups):
             group = gpu_context.kv_layer_groups_manager.kernel_groups[group_idx]
@@ -1877,8 +1884,13 @@ class BlendV3Module(InstanceLivenessTarget):
                     head_size=rope_state.head_size,
                     slot_mapping_base=0,
                     slot_mapping_capacity=0,
-                    cos_sin_cache=group_cos_sin.data_ptr(),
-                    rot_dim=int(group_cos_sin.shape[1]),
+                    # NoPE (no cache): ptr 0 makes the executor skip re-RoPE.
+                    cos_sin_cache=(
+                        group_cos_sin.data_ptr() if group_cos_sin is not None else 0
+                    ),
+                    rot_dim=(
+                        int(group_cos_sin.shape[1]) if group_cos_sin is not None else 0
+                    ),
                     rope_num_kv_heads=n_heads,
                     rope_head_stride=per_head,
                     key_scalar_type=at_scalar,

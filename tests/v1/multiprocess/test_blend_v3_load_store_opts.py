@@ -339,7 +339,7 @@ def test_batched_rope_raises_on_compressed_layout():
         shape=(2, 2, 4, 64)
     )
     rope_state = SimpleNamespace(
-        head_size=32, cos_sin_cache=MagicMock(), is_neox_style=True
+        head_size=32, cos_sin_caches=[MagicMock()], is_neox_style=True
     )
 
     eng = MagicMock(spec=v3_mod.BlendV3Module)
@@ -558,8 +558,24 @@ def test_register_rope_rejects_invalid_group_to_cache():
     # Model has engine groups {0, 1} but the map only covers group 0.
     with pytest.raises(ValueError, match="engine groups up to index 1"):
         eng.cb_register_rope(1, caches, 8, True, group_to_cache=[0])
-    with pytest.raises(ValueError, match=">=1 cos/sin cache"):
-        eng.cb_register_rope(1, [], 8, True, group_to_cache=[])
+    # A map referencing caches that were never sent is rejected even when
+    # the cache list is empty (the NoPE form requires an empty map too).
+    with pytest.raises(ValueError, match="outside"):
+        eng.cb_register_rope(1, [], 8, True, group_to_cache=[0, 0])
+
+
+def test_register_rope_accepts_nope_zero_caches():
+    """NoPE models register zero cos/sin caches; the stored rope state keeps
+    the head layout and every group resolves to no cache (re-RoPE skipped)."""
+    eng = _rope_registration_engine(engine_group_indices=[0, 1])
+
+    eng.cb_register_rope(1, [], 128, True, group_to_cache=[])
+
+    state = eng._cb_rope_state[1]
+    assert state.cos_sin_caches == []
+    assert state.head_size == 128
+    assert state.cache_for_group(0) is None
+    assert state.cache_for_group(1) is None
 
 
 def test_register_rope_requires_registered_instance():
