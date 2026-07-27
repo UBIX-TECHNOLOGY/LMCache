@@ -1252,9 +1252,13 @@ class BlendV3Module(InstanceLivenessTarget):
                     for c in candidates
                     if c.old_st != c.cur_st or (c.cur_st // chunk_size) not in retained
                 ]
-            job.non_prefix = self._non_overlapping_after_prefix(
-                candidates, prefix_tokens
-            )
+            # Prefix-filter only — the overlap dedup runs AFTER the prefetch
+            # (see the classify site below). Two generations of the same content
+            # match at different offsets and overlap, so deduping here picks a
+            # winner blind to whether its object can actually be fetched; when
+            # that guess is wrong the whole request loses CB even though a
+            # perfectly good alternative was in hand (task #38).
+            job.non_prefix = [c for c in candidates if c.cur_st >= prefix_tokens]
             # CB reconcile trace (task #38): where candidates are lost between
             # the fingerprint table and the segments the client receives.
             logger.info(
@@ -1322,13 +1326,27 @@ class BlendV3Module(InstanceLivenessTarget):
 
         # --- BOTH legs ready: classify the complement + finalize. ---
         if job.handle is not None:
-            found = self._sparse_classify(
+            fetched = self._sparse_classify(
                 key,
                 job.non_prefix or [],
                 job.found_uidx or set(),
                 job.per_hash_obj_keys or {},
                 job.expanded_uidx or [],
             )
+            # Overlap dedup over the RETRIEVABLE candidates: two matches across
+            # the same request range cannot both scatter, and now the loser is
+            # chosen among chunks we know we can serve. Keys loaded for the
+            # candidates dropped here are released by the retrieve path's
+            # orphan sweep (they stay in the lookup obj-key cache).
+            found = self._non_overlapping_after_prefix(fetched, prefix_chunks * chunk_size)
+            if len(found) != len(fetched):
+                logger.debug(
+                    "CB reconcile kept %d of %d retrievable matches after "
+                    "overlap dedup (req=%s)",
+                    len(found),
+                    len(fetched),
+                    rid,
+                )
         else:
             found = []
 
