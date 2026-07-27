@@ -865,6 +865,28 @@ class BlendV3Module(InstanceLivenessTarget):
             ),
             external_request_id=key.request_id,
         )
+        # CB probe (task #38): is each submitted candidate's object actually in
+        # L1 at submit time? Distinguishes "the fingerprint table advertises a
+        # chunk whose object was never written / was evicted" from "the object
+        # is there but the fetch failed".
+        l1 = set(handle.l1_found_indices)
+        logger.info(
+            "[cb_reconcile] req=%s prefetch: uniq_keys=%d l1_resident=%d l2=%d "
+            "per_match=%s",
+            key.request_id,
+            len(uniq_keys),
+            len(l1),
+            len(handle.l2_orig_indices),
+            [
+                (
+                    r.old_st,
+                    r.cur_st,
+                    r.hash[:6].hex(),
+                    "L1" if expanded_uidx[j * world_size] in l1 else "MISS",
+                )
+                for j, r in enumerate(matches)
+            ][:12],
+        )
         return handle, per_hash_obj_keys, expanded_uidx
 
     def _sparse_classify(
@@ -1416,14 +1438,16 @@ class BlendV3Module(InstanceLivenessTarget):
             tokens_in_range = list(key.token_ids)[key.start : key.end]
             start_chunk_idx = 1 if key.start == 0 else 0
             # NOTE (Jiayi): instrumentation — confirm fingerprint enqueue on store
-            logger.debug(
-                "CB store fp-enqueue rid=%s wid=%s start=%d end=%d nhashes=%d skip=%d",
+            logger.info(
+                "CB store fp-enqueue rid=%s wid=%s start=%d end=%d nhashes=%d "
+                "skip=%d hashes=%s",
                 key.request_id,
                 key.worker_id,
                 key.start,
                 key.end,
                 len(chunk_hashes),
                 start_chunk_idx,
+                [h[:6].hex() for h in chunk_hashes[start_chunk_idx:]][:12],
             )
             job = (tokens_in_range, chunk_hashes, start_chunk_idx, key.start)
             with self._pending_fp_lock:
