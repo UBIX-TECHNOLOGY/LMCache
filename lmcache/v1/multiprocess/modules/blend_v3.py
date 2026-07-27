@@ -901,6 +901,21 @@ class BlendV3Module(InstanceLivenessTarget):
             else:
                 stale_hashes.append(r.hash)
 
+        if len(found_cb_match_result) != len(matches):
+            logger.info(
+                "[cb_reconcile] req=%s sparse_classify: submitted=%d found=%d "
+                "stale=%d (ws=%d) stale_at=%s",
+                key.request_id,
+                len(matches),
+                len(found_cb_match_result),
+                len(stale_hashes),
+                world_size,
+                [
+                    (r.old_st, r.cur_st)
+                    for r in matches
+                    if r not in found_cb_match_result
+                ][:12],
+            )
         # Reset strikes for confirmed hashes.
         if found_cb_match_result:
             with self._pending_fp_lock:
@@ -1217,6 +1232,18 @@ class BlendV3Module(InstanceLivenessTarget):
                 ]
             job.non_prefix = self._non_overlapping_after_prefix(
                 candidates, prefix_tokens
+            )
+            # CB reconcile trace (task #38): where candidates are lost between
+            # the fingerprint table and the segments the client receives.
+            logger.info(
+                "[cb_reconcile] req=%s prefix_tok=%d candidates=%d kept=%d "
+                "cand=%s kept=%s",
+                rid,
+                prefix_tokens,
+                len(candidates),
+                len(job.non_prefix),
+                [(c.old_st, c.cur_st) for c in candidates][:12],
+                [(c.old_st, c.cur_st) for c in job.non_prefix][:12],
             )
             if job.non_prefix:
                 layout_desc = self._resolve_cb_layout_desc(
