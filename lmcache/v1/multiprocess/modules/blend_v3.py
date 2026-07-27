@@ -190,6 +190,36 @@ class BlendTokenRangeMatcherV3:
         # V3 addition: compact_chunk_id -> full poly hash, for collision reject.
         self._chunk_poly_hash: list[int] = []
 
+    def _content_is_live(self, poly_hash: int) -> bool:
+        """Is a non-evicted chunk already registered for this exact content?
+
+        The token-hash dedup in ``on_new_token_hashes`` cannot answer this:
+        LMCache chains a token hash over the preceding tokens, so the same
+        chunk content stored behind a different preamble hashes differently
+        every time. A CacheBlend blend writes its result back and does exactly
+        that, so without a content-level check each blend registers another
+        generation of content the matcher already holds *and displaces the
+        previous one in the table* (its object then ages out and every later
+        lookup classifies the content stale — the failure investigated as
+        task #38). Keeping the first generation is also the cheaper choice:
+        it is the one whose objects are already warm.
+
+        Self-healing on eviction — ``remove_chunks`` clears both fields below,
+        so once the incumbent object goes away the content is registrable
+        again by the next store that carries it.
+
+        Caller must hold ``self._lock``.
+        """
+        cid = int(self._table_id[poly_hash & int(self._mask)])
+        if cid < 0:
+            return False
+        # A shared slot can also mean a poly-hash collision, so compare the
+        # full hash; an evicted entry has its token hash cleared to None.
+        return (
+            self._chunk_token_hash[cid] is not None
+            and self._chunk_poly_hash[cid] == poly_hash
+        )
+
     def on_new_token_hashes(
         self,
         token_ids: list[int],
@@ -225,6 +255,7 @@ class BlendTokenRangeMatcherV3:
                 i
                 for i in range(start_chunk_idx, n)
                 if token_hashes[i] not in self._token_hash_to_compact_id
+                and not self._content_is_live(int(chunk_hashes[i]))
             ]
             if not new_idxs:
                 return
