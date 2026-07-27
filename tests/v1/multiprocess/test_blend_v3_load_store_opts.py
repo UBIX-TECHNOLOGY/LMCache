@@ -1008,3 +1008,57 @@ def test_native_plan_falls_back_for_compressed_group():
         )
         is None
     )
+
+
+def test_flat_plan_emits_no_rope_rows_for_a_nope_model():
+    """NoPE models register zero cos/sin caches, so a shifted match needs no
+    re-RoPE (``cache_for_group`` returns None for every group).
+
+    Emitting the rope rows anyway costs twice over: pybind unpacks the flat
+    tables into C++ structs while the GIL is still HELD (the release happens
+    after the unpack), and the executor then walks ramp-rope entries that
+    cannot change a value. Measured on Nemotron-3-Ultra, shifted matches cost
+    5-20x an aligned match's scatter, and Nemotron attention is NoPE.
+    """
+    # Third Party
+    import numpy as np
+    import torch
+
+    eng, gpu_context, rope_state, obj_bytes = _build_plan_engine_and_context()
+
+    def pair(cur_st, cur_ed, old_st):
+        return (
+            SimpleNamespace(cur_st=cur_st, cur_ed=cur_ed, old_st=old_st),
+            _lazy_memory_obj(obj_bytes, address=cur_st * 1000),
+        )
+
+    # Every chunk shifted (old != cur) — the worst case for rope rows.
+    runs = [[pair(0, 4, 100), pair(4, 8, 104), pair(8, 12, 108)]]
+    resolved_groups = [
+        (torch.tensor([10, 11, 12], dtype=torch.long), 4),
+        (torch.tensor([20, 21, 22], dtype=torch.long), 4),
+    ]
+
+    with_rope = eng._build_cb_retrieve_plan_flat(
+        gpu_context, rope_state, resolved_groups, runs, max_batch=2
+    )
+    assert with_rope is not None
+    _, (_, ropes_r, scatters_r, offsets_r), _ = with_rope
+    # 3 shifted chunks x 2 groups.
+    assert ropes_r.shape[0] == 6
+
+    rope_state.cos_sin_caches = []  # NoPE
+    nope = eng._build_cb_retrieve_plan_flat(
+        gpu_context, rope_state, resolved_groups, runs, max_batch=2
+    )
+    assert nope is not None
+    _, (staging_n, ropes_n, scatters_n, offsets_n), _ = nope
+
+    assert ropes_n.shape[0] == 0, "NoPE must emit no rope rows"
+    assert (offsets_n[:, 1] == 0).all(), "rope CSR offsets must stay at zero"
+    # The actual data movement is untouched: same staging and scatter tables.
+    assert np.array_equal(scatters_n, scatters_r)
+    assert offsets_n.shape == offsets_r.shape
+    assert np.array_equal(offsets_n[:, 0], offsets_r[:, 0])
+    assert np.array_equal(offsets_n[:, 2], offsets_r[:, 2])
+    assert staging_n.shape[0] == 3

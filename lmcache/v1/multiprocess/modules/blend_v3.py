@@ -2134,6 +2134,16 @@ class BlendV3Module(InstanceLivenessTarget):
 
         groups_arr = np.arange(num_groups, dtype=np.int64)
         shifted = old_st != cur_st
+        if not rope_state.cos_sin_caches:
+            # NoPE models (NemotronH attention applies no rotary at all)
+            # register zero caches, so a shifted match needs no re-RoPE and
+            # cache_for_group returns None for every group. Emitting the rope
+            # rows anyway costs twice: pybind unpacks the tables into C++
+            # structs while the GIL is still HELD (the release happens after
+            # the unpack), and the executor then walks ramp-rope entries that
+            # cannot change a value. Marking nothing shifted drops both, and
+            # leaves the staging/scatter tables untouched.
+            shifted = np.zeros_like(shifted)
         n_shifted = int(shifted.sum())
         ropes = np.stack(
             [
