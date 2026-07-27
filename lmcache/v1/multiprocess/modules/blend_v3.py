@@ -514,8 +514,13 @@ class BlendV3Module(InstanceLivenessTarget):
 
         # vLLM may call retrieve twice per request (partial- then full-block
         # alloc): ranges already scattered, so the repeat call skips them.
-        # Bounded LRU keyed by request id.
-        self._cb_applied_match_ranges: "OrderedDict[str, set[tuple[bytes, int, int]]]" = OrderedDict()  # noqa: E501
+        # Bounded LRU keyed by (request id, WORKER id) — every TP rank scatters
+        # into its own KV buffers, so a range applied by one rank is NOT applied
+        # for the others. Keying on the request alone made the first rank to
+        # arrive claim the whole match set and the rest return a silent
+        # zero-work success, leaving their buffers untouched (found on Nemotron
+        # TP4: one rank of four blended, and which one varied per run).
+        self._cb_applied_match_ranges: "OrderedDict[tuple[str, int | None], set[tuple[bytes, int, int]]]" = OrderedDict()  # noqa: E501
 
         # Request-invariant retrieve-plan specs per GPU context (entries die
         # with the context). The cached tuple holds the rope_state it was
@@ -2245,7 +2250,10 @@ class BlendV3Module(InstanceLivenessTarget):
         # ranges already scattered (blocks never move mid-prefill), returning
         # before the obj-key/prefetched-read machinery (~7-20 ms).
         applied_ranges = self._cb_applied_match_ranges
-        prior_applied = applied_ranges.get(key.request_id)
+        # Per (request, worker): see the field's definition. A rank must not
+        # inherit another rank's applied set — it has its own KV buffers.
+        applied_key = (key.request_id, key.worker_id)
+        prior_applied = applied_ranges.get(applied_key)
         if prior_applied:
             cb_match_result = [
                 r
@@ -2542,10 +2550,13 @@ class BlendV3Module(InstanceLivenessTarget):
 
         # Record scattered ranges for the repeat-call guard (bounded LRU).
         if applied_now:
-            applied_entry = applied_ranges.setdefault(key.request_id, set())
+            applied_entry = applied_ranges.setdefault(applied_key, set())
             applied_entry.update(applied_now)
-            applied_ranges.move_to_end(key.request_id)
-            while len(applied_ranges) > 4096:
+            applied_ranges.move_to_end(applied_key)
+            # One entry per (request, worker), so scale the cap by world size to
+            # keep the same number of *requests* covered as at TP1.
+            cap = 4096 * max(1, int(key.world_size or 1))
+            while len(applied_ranges) > cap:
                 applied_ranges.popitem(last=False)
 
         _scatter_ms = (time.perf_counter() - _retrieve_t0) * 1000
