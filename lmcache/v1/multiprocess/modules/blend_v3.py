@@ -12,6 +12,7 @@ from dataclasses import dataclass
 from queue import Empty as QueueEmpty
 from queue import Queue
 from typing import TYPE_CHECKING, Any
+import os
 import threading
 import time
 import weakref
@@ -1490,7 +1491,33 @@ class BlendV3Module(InstanceLivenessTarget):
             if not chunk_hashes:
                 return result
             tokens_in_range = list(key.token_ids)[key.start : key.end]
-            start_chunk_idx = 1 if key.start == 0 else 0
+            # Chunk 0 is skipped because the prefix lookup leg owns it: that
+            # leg always matches from position 0, so a content fingerprint for
+            # chunk 0 would be redundant.
+            #
+            # That reasoning fails for recurrent-state hybrids (NemotronH
+            # mamba2), which run CB_DISABLE_PREFIX_LEG=1 — a prefix-class match
+            # hands back KV without the recurrent state it was produced under.
+            # With the leg off, chunk 0 is owned by nobody: never fingerprinted,
+            # so never matchable, so every request recomputes its first chunk.
+            #
+            # Indexing it is nonetheless OPT-IN (CB_INDEX_CHUNK0=1) because it
+            # is a measured net LOSS today. On Ultra TP8 30k it does exactly
+            # what it should to the forward — recompute set 28.9% -> 17.1%,
+            # forward.total 768 -> 588 ms — but the extra match makes the
+            # matcher select a *shifted* alignment family (segments at
+            # 17 + k*4160 instead of k*4160). Task #31's store skip requires a
+            # match to land on the store's chunk grid, so it goes from skipping
+            # 6 of 7 chunks to skipping none: store.encode 55 -> 363 ms, a net
+            # +120 ms. See docs/mamba2_fused_aux_design.md section 27.
+            #
+            # The flag exists so the forward-side win is one env var away once
+            # #31 handles shifted matches, which is the actual blocker.
+            index_chunk0 = (
+                os.environ.get("CB_DISABLE_PREFIX_LEG", "0") != "0"
+                and os.environ.get("CB_INDEX_CHUNK0", "0") != "0"
+            )
+            start_chunk_idx = 0 if (key.start != 0 or index_chunk0) else 1
             # NOTE (Jiayi): instrumentation — confirm fingerprint enqueue on store
             logger.info(
                 "CB store fp-enqueue rid=%s wid=%s start=%d end=%d nhashes=%d "
